@@ -43,7 +43,6 @@ let failJiraIssueKeys = [];
     }
     const owner = repository.owner.login;
     const repo = repository.name;
-    const prNumber = payload.number;
     const pullRequest = payload.pull_request;
     if (pullRequest == null) {
         core.setFailed("github.context.payload.pull_request is null");
@@ -57,7 +56,7 @@ let failJiraIssueKeys = [];
             core.setFailed("jiraVersionName is null");
             return;
         }
-        const commitMessages = await getGitHubCommitMessages(githubToken, owner, repo, prNumber);
+        const commitMessages = await getGitHubCommitMessages(githubToken, owner, repo, pullRequest.base.sha, pullRequest.head.sha);
         const rawJiraIssueKeys = extractJiraIssueKeys(commitMessages);
         console.log("raw jiraIssueKeys: ", rawJiraIssueKeys);
         const jiraBaseUrl = `https://${jiraDomain}.atlassian.net/rest/api/3`;
@@ -78,20 +77,26 @@ let failJiraIssueKeys = [];
         core.setFailed(error.message);
     }
 })();
-async function getGitHubCommitMessages(githubToken, owner, repo, prNumber) {
+// The pull request commits endpoint returns at most 250 commits, so compare base...head instead.
+async function getGitHubCommitMessages(githubToken, owner, repo, baseSha, headSha) {
     const octokit = new rest_1.Octokit({ auth: githubToken, });
-    const result = await octokit.paginate("GET /repos/{owner}/{repo}/pulls/{prNum}/commits", {
+    const pages = octokit.paginate.iterator("GET /repos/{owner}/{repo}/compare/{basehead}", {
         "owner": owner,
         "repo": repo,
-        "prNum": prNumber,
+        "basehead": `${baseSha}...${headSha}`,
         "per_page": 100,
         "headers": {
             "X-GitHub-Api-Version": "2022-11-28",
         },
     });
-    return result.flat().map((data) => {
-        return data.commit.message;
-    });
+    const commitMessages = [];
+    for await (const response of pages) {
+        const data = response.data;
+        for (const commit of data.commits) {
+            commitMessages.push(commit.commit.message);
+        }
+    }
+    return commitMessages;
 }
 function extractJiraIssueKeys(commitMessages) {
     const regex = new RegExp(`^[A-Z]+-\\d+`);
