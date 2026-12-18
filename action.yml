@@ -25,6 +25,12 @@ inputs:
     description: 'Skip child jira issue'
     required: false
     default: "true"
+  submodule-paths:
+    description: 'Submodule paths (one per line). Jira keys are also extracted from the submodule commits between the pointers this PR moves'
+    required: false
+  submodule-skip-summary-prefixes:
+    description: 'Skip issues found only in submodule commits when the Jira summary starts with one of these prefixes (one per line)'
+    required: false
 
 outputs:
   jira_issue_keys:

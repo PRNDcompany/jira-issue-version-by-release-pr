@@ -19,6 +19,15 @@ This action extract jira keys from release PR and add version to target jira iss
   - If you create Epic issue and add child issue, that issue is not subtask issue. but we don't want to add version to child issue like `sub-task`
   - but if you want to add version to child issue, set `false`
   - default: `true`
+- `submodule-paths`: Submodule paths, one per line
+  - A submodule change appears in the PR as a single pointer move, so its commits are not in the PR commit list
+  - For each path, the action compares the submodule pointer at the PR merge base with the one at the PR head, and also extracts Jira keys from the submodule repository's commits in that range
+  - `github-token` needs read access to the submodule repository
+  - default: none
+- `submodule-skip-summary-prefixes`: Jira summary prefixes to skip, one per line
+  - Applies only to issues found in submodule commits and not in the PR's own commits
+  - ex) `[workflow]`
+  - default: none
 
 ### Jira Token
 https://developer.atlassian.com/cloud/jira/platform/basic-auth-for-rest-apis/
