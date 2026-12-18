@@ -12,6 +12,8 @@ let failJiraIssueKeys: string[] = [];
     const jiraVersionPrefix = core.getInput("jira-version-prefix")
     const skipSubtask = core.getInput("skip-subtask") == 'true'
     const skipChild = core.getInput("skip-child") == 'true'
+    const submodulePaths = core.getMultilineInput("submodule-paths")
+    const submoduleSkipSummaryPrefixes = core.getMultilineInput("submodule-skip-summary-prefixes")
 
     const payload = github.context.payload
     const repository = payload.repository
@@ -37,10 +39,19 @@ let failJiraIssueKeys: string[] = [];
         }
 
         const commitMessages = await getGitHubCommitMessages(githubToken, owner, repo, pullRequest.base.sha, pullRequest.head.sha)
-        const rawJiraIssueKeys = extractJiraIssueKeys(commitMessages)
+        const repoJiraIssueKeys = extractJiraIssueKeys(commitMessages)
+        const submoduleCommitMessages = await getSubmoduleCommitMessages(githubToken, owner, repo, pullRequest.base.sha, pullRequest.head.sha, submodulePaths)
+        const submoduleOnlyJiraIssueKeys = extractJiraIssueKeys(submoduleCommitMessages)
+            .filter((key: string) => !repoJiraIssueKeys.includes(key))
+        console.log("submodule only jiraIssueKeys: ", submoduleOnlyJiraIssueKeys)
+        const rawJiraIssueKeys = sortJiraIssueKeys([...repoJiraIssueKeys, ...submoduleOnlyJiraIssueKeys])
         console.log("raw jiraIssueKeys: ", rawJiraIssueKeys)
         const jiraBaseUrl = `https://${jiraDomain}.atlassian.net/rest/api/3`
-        const jiraIssues: Issue[] = await getValidateJiraIssues(jiraToken, jiraBaseUrl, rawJiraIssueKeys, jiraVersionName, skipSubtask, skipChild)
+        const validJiraIssues: Issue[] = await getValidateJiraIssues(jiraToken, jiraBaseUrl, rawJiraIssueKeys, jiraVersionName, skipSubtask, skipChild)
+        const jiraIssues = validJiraIssues.filter((issue: Issue) => {
+            const isSubmoduleOnly = submoduleOnlyJiraIssueKeys.includes(issue.key)
+            return !(isSubmoduleOnly && submoduleSkipSummaryPrefixes.some((prefix: string) => issue.summary.startsWith(prefix)))
+        })
         console.log("jiraIssues: ", jiraIssues)
         for (const issue of jiraIssues) {
             await addJiraIssueVersion(jiraToken, jiraBaseUrl, issue.key, jiraVersionName)
@@ -84,6 +95,66 @@ async function getGitHubCommitMessages(githubToken: string, owner: string, repo:
     return commitMessages
 }
 
+// A submodule change shows up in the pull request as a single pointer move, so the keys
+// have to come from the submodule repository's own commits between the two pointers.
+async function getSubmoduleCommitMessages(githubToken: string, owner: string, repo: string, baseSha: string, headSha: string, submodulePaths: string[]): Promise<string[]> {
+    if (submodulePaths.length == 0) {
+        return []
+    }
+    const octokit = new Octokit({auth: githubToken,})
+    const compare: any = await octokit.request("GET /repos/{owner}/{repo}/compare/{basehead}", {
+        "owner": owner,
+        "repo": repo,
+        "basehead": `${baseSha}...${headSha}`,
+        "per_page": 1,
+    })
+    const mergeBaseSha: string = compare.data.merge_base_commit.sha
+
+    const commitMessages: string[] = []
+    for (const path of submodulePaths) {
+        const before = await getSubmodulePointer(octokit, owner, repo, path, mergeBaseSha)
+        const after = await getSubmodulePointer(octokit, owner, repo, path, headSha)
+        if (before == null || after == null || before.sha == after.sha) {
+            console.log(`[submodule][${path}]: no pointer change`)
+            continue
+        }
+        console.log(`[submodule][${path}]: ${after.owner}/${after.repo} ${before.sha}...${after.sha}`)
+        try {
+            commitMessages.push(...await getGitHubCommitMessages(githubToken, after.owner, after.repo, before.sha, after.sha))
+        } catch (e: any) {
+            // The old pointer can be gone from the submodule repository (rebased or deleted branch).
+            core.warning(`[submodule][${path}]: ${e.message}`)
+        }
+    }
+    return commitMessages
+}
+
+async function getSubmodulePointer(octokit: Octokit, owner: string, repo: string, path: string, ref: string): Promise<SubmodulePointer | null> {
+    let content: any
+    try {
+        const response = await octokit.request("GET /repos/{owner}/{repo}/contents/{path}", {
+            "owner": owner,
+            "repo": repo,
+            "path": path,
+            "ref": ref,
+        })
+        content = response.data
+    } catch (e: any) {
+        if (e.status == 404) {
+            return null
+        }
+        throw e
+    }
+    if (content.type != "submodule") {
+        return null
+    }
+    const matches = new RegExp(`github\\.com[:/]([^/]+)/(.+?)(\\.git)?$`).exec(content.submodule_git_url)
+    if (matches == null) {
+        return null
+    }
+    return {sha: content.sha, owner: matches[1], repo: matches[2]}
+}
+
 function extractJiraIssueKeys(commitMessages: string[]): string[] {
     const regex = new RegExp(`^[A-Z]+-\\d+`)
     const jiraKeys: string[] = []
@@ -101,6 +172,10 @@ function extractJiraIssueKeys(commitMessages: string[]): string[] {
             }
         }
     }
+    return sortJiraIssueKeys(jiraKeys)
+}
+
+function sortJiraIssueKeys(jiraKeys: string[]): string[] {
     // sort by number
     return jiraKeys.sort((first, second) => (first > second ? 1 : -1))
 }
@@ -127,7 +202,7 @@ async function getValidateJiraIssues(jiraToken: string, baseUrl: string, jiraIss
                 .catch((e: any) => {
                     console.log(`[getJiraIssue][${jiraIssueKey}]: ${e.message}}`)
                     failJiraIssueKeys.push(jiraIssueKey)
-                    return new Issue("", true, [])
+                    return new Issue("", "", true, [])
                 })
         })
     );
@@ -162,7 +237,7 @@ async function getJiraIssue(jiraToken: string, baseUrl: string, jiraIssueKey: st
     const fields = response.fields
     const fixVersions = fields.fixVersions.map((fixVersion: any) => fixVersion.name)
     const parentKey = fields.parent?.key
-    return new Issue(jiraIssueKey, fields.issuetype.subtask, fixVersions, parentKey)
+    return new Issue(jiraIssueKey, fields.summary, fields.issuetype.subtask, fixVersions, parentKey)
 }
 
 
@@ -184,17 +259,25 @@ async function addJiraIssueVersion(jiraToken: string, baseUrl: string, jiraIssue
     });
 }
 
+type SubmodulePointer = {
+    sha: string
+    owner: string
+    repo: string
+}
+
 class Issue {
 
     key: string
+    summary: string
     project: string
     isSubtask: boolean
     fixVersions: string[]
     parentKey?: string
     parentProject?: string
 
-    constructor(key: string, isSubtask: boolean, fixVersions: string[], parentKey?: string) {
+    constructor(key: string, summary: string, isSubtask: boolean, fixVersions: string[], parentKey?: string) {
         this.key = key;
+        this.summary = summary;
         this.project = key.split("-")[0];
         this.isSubtask = isSubtask;
         this.fixVersions = fixVersions;
