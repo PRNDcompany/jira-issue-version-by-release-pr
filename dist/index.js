@@ -94,7 +94,7 @@ async function getGitHubCommitMessages(githubToken, owner, repo, prNumber) {
     });
 }
 function extractJiraIssueKeys(commitMessages) {
-    const regex = new RegExp(`^[A-Z]+-\\d+`, "g");
+    const regex = new RegExp(`^[A-Z]+-\\d+`);
     const jiraKeys = [];
     for (const commitMessage of commitMessages) {
         // Find jira id per commitMessage
