@@ -28,6 +28,9 @@ const github = __importStar(require("@actions/github"));
 const request = __importStar(require("request-promise"));
 const rest_1 = require("@octokit/rest");
 let failJiraIssueKeys = [];
+const JIRA_CONCURRENCY = 5;
+const JIRA_MAX_ATTEMPTS = 4;
+const JIRA_DEFAULT_RETRY_DELAY_MS = 2000;
 (async () => {
     const githubToken = core.getInput("github-token");
     const jiraToken = core.getInput("jira-token");
@@ -74,7 +77,7 @@ let failJiraIssueKeys = [];
         });
         console.log("jiraIssues: ", jiraIssues);
         for (const issue of jiraIssues) {
-            await addJiraIssueVersion(jiraToken, jiraBaseUrl, issue.key, jiraVersionName)
+            await withRateLimitRetry(() => addJiraIssueVersion(jiraToken, jiraBaseUrl, issue.key, jiraVersionName))
                 .catch((e) => {
                 console.log(`[addJiraIssueVersion][${issue.key}]: ${e.message}}`);
                 failJiraIssueKeys.push(issue.key);
@@ -208,14 +211,14 @@ function getJiraVersionName(branchName, jiraVersionPrefix) {
 }
 async function getValidateJiraIssues(jiraToken, baseUrl, jiraIssueKeys, jiraVersionName, skipSubtask, skipChild) {
     // Get jira issue from jiraIssueKey
-    const jiraIssues = await Promise.all(jiraIssueKeys.map((jiraIssueKey) => {
-        return getJiraIssue(jiraToken, baseUrl, jiraIssueKey)
+    const jiraIssues = await mapWithConcurrency(jiraIssueKeys, JIRA_CONCURRENCY, (jiraIssueKey) => {
+        return withRateLimitRetry(() => getJiraIssue(jiraToken, baseUrl, jiraIssueKey))
             .catch((e) => {
             console.log(`[getJiraIssue][${jiraIssueKey}]: ${e.message}}`);
             failJiraIssueKeys.push(jiraIssueKey);
             return new Issue("", "", true, []);
         });
-    }));
+    });
     // Filter subtask and already fixed version
     return jiraIssues.filter((issue) => {
         if (issue.key == "") {
@@ -265,6 +268,35 @@ async function addJiraIssueVersion(jiraToken, baseUrl, jiraIssueKey, jiraVersion
             }
         }
     });
+}
+// Jira Cloud answers a burst of parallel requests with 429, so cap the fan-out and honor Retry-After.
+async function withRateLimitRetry(call) {
+    var _a, _b;
+    for (let attempt = 1;; attempt++) {
+        try {
+            return await call();
+        }
+        catch (e) {
+            if (e.statusCode != 429 || attempt >= JIRA_MAX_ATTEMPTS) {
+                throw e;
+            }
+            const retryAfterSeconds = Number((_b = (_a = e.response) === null || _a === void 0 ? void 0 : _a.headers) === null || _b === void 0 ? void 0 : _b["retry-after"]);
+            const delayMs = retryAfterSeconds > 0 ? retryAfterSeconds * 1000 : JIRA_DEFAULT_RETRY_DELAY_MS * attempt;
+            await new Promise((resolve) => setTimeout(resolve, delayMs));
+        }
+    }
+}
+async function mapWithConcurrency(items, limit, fn) {
+    const results = new Array(items.length);
+    let nextIndex = 0;
+    const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+        while (nextIndex < items.length) {
+            const index = nextIndex++;
+            results[index] = await fn(items[index]);
+        }
+    });
+    await Promise.all(workers);
+    return results;
 }
 class Issue {
     constructor(key, summary, isSubtask, fixVersions, parentKey) {
