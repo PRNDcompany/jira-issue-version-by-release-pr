@@ -5,6 +5,10 @@ import {Octokit} from "@octokit/rest";
 
 let failJiraIssueKeys: string[] = [];
 
+const JIRA_CONCURRENCY = 5;
+const JIRA_MAX_ATTEMPTS = 4;
+const JIRA_DEFAULT_RETRY_DELAY_MS = 2000;
+
 (async () => {
     const githubToken = core.getInput("github-token")
     const jiraToken = core.getInput("jira-token")
@@ -54,7 +58,7 @@ let failJiraIssueKeys: string[] = [];
         })
         console.log("jiraIssues: ", jiraIssues)
         for (const issue of jiraIssues) {
-            await addJiraIssueVersion(jiraToken, jiraBaseUrl, issue.key, jiraVersionName)
+            await withRateLimitRetry(() => addJiraIssueVersion(jiraToken, jiraBaseUrl, issue.key, jiraVersionName))
                 .catch((e: any) => {
                     console.log(`[addJiraIssueVersion][${issue.key}]: ${e.message}}`)
                     failJiraIssueKeys.push(issue.key)
@@ -196,16 +200,14 @@ function getJiraVersionName(branchName: string, jiraVersionPrefix?: string): str
 
 async function getValidateJiraIssues(jiraToken: string, baseUrl: string, jiraIssueKeys: string[], jiraVersionName: string, skipSubtask: boolean, skipChild: boolean) {
     // Get jira issue from jiraIssueKey
-    const jiraIssues: Issue[] = await Promise.all(
-        jiraIssueKeys.map((jiraIssueKey: string) => {
-            return getJiraIssue(jiraToken, baseUrl, jiraIssueKey)
-                .catch((e: any) => {
-                    console.log(`[getJiraIssue][${jiraIssueKey}]: ${e.message}}`)
-                    failJiraIssueKeys.push(jiraIssueKey)
-                    return new Issue("", "", true, [])
-                })
-        })
-    );
+    const jiraIssues: Issue[] = await mapWithConcurrency(jiraIssueKeys, JIRA_CONCURRENCY, (jiraIssueKey: string) => {
+        return withRateLimitRetry(() => getJiraIssue(jiraToken, baseUrl, jiraIssueKey))
+            .catch((e: any) => {
+                console.log(`[getJiraIssue][${jiraIssueKey}]: ${e.message}}`)
+                failJiraIssueKeys.push(jiraIssueKey)
+                return new Issue("", "", true, [])
+            })
+    })
 
     // Filter subtask and already fixed version
     return jiraIssues.filter((issue: Issue) => {
@@ -257,6 +259,35 @@ async function addJiraIssueVersion(jiraToken: string, baseUrl: string, jiraIssue
             }
         }
     });
+}
+
+// Jira Cloud answers a burst of parallel requests with 429, so cap the fan-out and honor Retry-After.
+async function withRateLimitRetry<T>(call: () => Promise<T>): Promise<T> {
+    for (let attempt = 1; ; attempt++) {
+        try {
+            return await call()
+        } catch (e: any) {
+            if (e.statusCode != 429 || attempt >= JIRA_MAX_ATTEMPTS) {
+                throw e
+            }
+            const retryAfterSeconds = Number(e.response?.headers?.["retry-after"])
+            const delayMs = retryAfterSeconds > 0 ? retryAfterSeconds * 1000 : JIRA_DEFAULT_RETRY_DELAY_MS * attempt
+            await new Promise((resolve) => setTimeout(resolve, delayMs))
+        }
+    }
+}
+
+async function mapWithConcurrency<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+    const results: R[] = new Array(items.length)
+    let nextIndex = 0
+    const workers = Array.from({length: Math.min(limit, items.length)}, async () => {
+        while (nextIndex < items.length) {
+            const index = nextIndex++
+            results[index] = await fn(items[index])
+        }
+    })
+    await Promise.all(workers)
+    return results
 }
 
 type SubmodulePointer = {
